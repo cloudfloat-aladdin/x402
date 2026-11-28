@@ -1480,6 +1480,87 @@ describe("x402Client", () => {
       expect(mockClient.createPaymentPayloadCalls[0].requirements.amount).toBe("500000");
     });
 
+    describe("per-currency caps (JPYC + USDC on eip155:137)", () => {
+      // Assumes the core change in #3505: DefaultAsset.currency and
+      // spendControls.maxAmountPerPaymentByCurrency (decimal Money per currency).
+      const polygon = "eip155:137" as Network;
+      const pUsdc = {
+        asset: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
+        decimals: 6,
+        symbol: "USDC",
+        currency: "USD",
+      };
+      const jpyc = {
+        asset: "0xE7C3D8C9a439feDe00D2600032D5dB0Be71C3c29",
+        decimals: 18,
+        symbol: "JPYC",
+        currency: "JPY",
+      };
+      const jpycReq = (amount: string) =>
+        buildPaymentRequirements({ scheme: "exact", network: polygon, asset: jpyc.asset, amount });
+      const usdcReq = (amount: string) =>
+        buildPaymentRequirements({ scheme: "exact", network: polygon, asset: pUsdc.asset, amount });
+
+      function polygonClient(controls?: Parameters<x402Client["setSpendControls"]>[0]) {
+        const mockClient = new MockSchemeNetworkClient("exact");
+        mockClient.setFindDefaultAsset((asset, _network) => {
+          const a = asset.toLowerCase();
+          if (a === pUsdc.asset.toLowerCase()) return pUsdc;
+          if (a === jpyc.asset.toLowerCase()) return jpyc;
+          return undefined;
+        });
+        const client = new x402Client().register(polygon, mockClient);
+        if (controls !== undefined) client.setSpendControls(controls);
+        return { client, mockClient };
+      }
+
+      it("rejects JPYC with no JPY cap but still pays the USDC entry in the same 402", async () => {
+        const { client, mockClient } = polygonClient();
+        await client.createPaymentPayload(
+          buildPaymentRequired({
+            accepts: [jpycReq("100000000000000000000" /* 100 JPYC */), usdcReq("650000" /* $0.65 */)],
+          }),
+        );
+        expect(mockClient.createPaymentPayloadCalls).toHaveLength(1);
+        expect(mockClient.createPaymentPayloadCalls[0].requirements.asset).toBe(pUsdc.asset);
+      });
+
+      it("throws, naming the currency, when the only entry is JPYC and no JPY cap is set", async () => {
+        const { client } = polygonClient();
+        await expect(
+          client.createPaymentPayload(buildPaymentRequired({ accepts: [jpycReq("1000000000000000000")] })),
+        ).rejects.toThrow(/JPY/);
+      });
+
+      it("converts a JPY cap by 18 decimals: at the cap pays, one wei over rejects", async () => {
+        const { client, mockClient } = polygonClient({ maxAmountPerPaymentByCurrency: { JPY: "150" } });
+        await expect(
+          client.createPaymentPayload(
+            buildPaymentRequired({ accepts: [jpycReq("150000000000000000001")] }),
+          ),
+        ).rejects.toThrow(/maxAmountPerPayment/);
+        await client.createPaymentPayload(
+          buildPaymentRequired({ accepts: [jpycReq("150000000000000000000")] }),
+        );
+        expect(mockClient.createPaymentPayloadCalls).toHaveLength(1);
+      });
+
+      it("never applies the USD cap to JPYC, and passes the JPY atomic cap on context", async () => {
+        const { client, mockClient } = polygonClient({
+          maxAmountPerPayment: "$0.01",
+          maxAmountPerPaymentByCurrency: { JPY: "150" },
+        });
+        await client.createPaymentPayload(
+          buildPaymentRequired({
+            accepts: [usdcReq("500000" /* $0.50, over the USD cap */), jpycReq("100000000000000000000")],
+          }),
+        );
+        const call = mockClient.createPaymentPayloadCalls[0];
+        expect(call.requirements.asset).toBe(jpyc.asset);
+        expect(call.context?.maxAmountPerPayment).toBe("150000000000000000000");
+      });
+    });
+
     it("caps a second USD asset on the same network identically to the default", async () => {
       const mockClient = new MockSchemeNetworkClient("exact");
       mockClient.setFindDefaultAsset((asset, _network) => {
