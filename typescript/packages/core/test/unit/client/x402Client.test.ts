@@ -1481,8 +1481,9 @@ describe("x402Client", () => {
     });
 
     describe("per-currency caps (JPYC + USDC on eip155:137)", () => {
-      // Assumes the core change in #3505: DefaultAsset.currency and
-      // spendControls.maxAmountPerPaymentByCurrency (decimal Money per currency).
+      // Written against the core change proposed in #3505: DefaultAsset.currency and
+      // spendControls.maxAmountPerPaymentByCurrency (a decimal value, or false, per currency).
+      // A non-USD default asset with no cap set for its currency is rejected.
       const polygon = "eip155:137" as Network;
       const pUsdc = {
         asset: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
@@ -1496,6 +1497,7 @@ describe("x402Client", () => {
         symbol: "JPYC",
         currency: "JPY",
       };
+      const JPYC_100 = "100000000000000000000";
       const jpycReq = (amount: string) =>
         buildPaymentRequirements({ scheme: "exact", network: polygon, asset: jpyc.asset, amount });
       const usdcReq = (amount: string) =>
@@ -1514,26 +1516,41 @@ describe("x402Client", () => {
         return { client, mockClient };
       }
 
-      it("rejects JPYC with no JPY cap but still pays the USDC entry in the same 402", async () => {
+      it("skips JPYC with no JPY cap and still pays the USDC entry in the same 402", async () => {
         const { client, mockClient } = polygonClient();
         await client.createPaymentPayload(
-          buildPaymentRequired({
-            accepts: [jpycReq("100000000000000000000" /* 100 JPYC */), usdcReq("650000" /* $0.65 */)],
-          }),
+          buildPaymentRequired({ accepts: [jpycReq(JPYC_100), usdcReq("650000")] }),
         );
         expect(mockClient.createPaymentPayloadCalls).toHaveLength(1);
         expect(mockClient.createPaymentPayloadCalls[0].requirements.asset).toBe(pUsdc.asset);
       });
 
+      it("refuses both entries when no JPY cap is set and USDC is over $1, naming both", async () => {
+        const { client, mockClient } = polygonClient();
+        const err = await client
+          .createPaymentPayload(
+            buildPaymentRequired({ accepts: [jpycReq(JPYC_100), usdcReq("2000000")] }),
+          )
+          .catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).message).toMatch(/\bJPY\b/);
+        expect((err as Error).message).toMatch(/\$1/);
+        expect(mockClient.createPaymentPayloadCalls).toHaveLength(0);
+      });
+
       it("throws, naming the currency, when the only entry is JPYC and no JPY cap is set", async () => {
         const { client } = polygonClient();
         await expect(
-          client.createPaymentPayload(buildPaymentRequired({ accepts: [jpycReq("1000000000000000000")] })),
-        ).rejects.toThrow(/JPY/);
+          client.createPaymentPayload(
+            buildPaymentRequired({ accepts: [jpycReq("1000000000000000000")] }),
+          ),
+        ).rejects.toThrow(/\bJPY\b/);
       });
 
       it("converts a JPY cap by 18 decimals: at the cap pays, one wei over rejects", async () => {
-        const { client, mockClient } = polygonClient({ maxAmountPerPaymentByCurrency: { JPY: "150" } });
+        const { client, mockClient } = polygonClient({
+          maxAmountPerPaymentByCurrency: { JPY: "150" },
+        });
         await expect(
           client.createPaymentPayload(
             buildPaymentRequired({ accepts: [jpycReq("150000000000000000001")] }),
@@ -1551,13 +1568,27 @@ describe("x402Client", () => {
           maxAmountPerPaymentByCurrency: { JPY: "150" },
         });
         await client.createPaymentPayload(
-          buildPaymentRequired({
-            accepts: [usdcReq("500000" /* $0.50, over the USD cap */), jpycReq("100000000000000000000")],
-          }),
+          buildPaymentRequired({ accepts: [usdcReq("500000"), jpycReq(JPYC_100)] }),
         );
         const call = mockClient.createPaymentPayloadCalls[0];
         expect(call.requirements.asset).toBe(jpyc.asset);
         expect(call.context?.maxAmountPerPayment).toBe("150000000000000000000");
+      });
+
+      it("treats { JPY: false } as uncapped JPYC while USDC stays under $1", async () => {
+        const { client, mockClient } = polygonClient({
+          maxAmountPerPaymentByCurrency: { JPY: false },
+        });
+        await client.createPaymentPayload(
+          buildPaymentRequired({
+            accepts: [usdcReq("2000000"), jpycReq("5000000000000000000000000")],
+          }),
+        );
+        expect(mockClient.createPaymentPayloadCalls).toHaveLength(1);
+        expect(mockClient.createPaymentPayloadCalls[0].requirements.asset).toBe(jpyc.asset);
+        await expect(
+          client.createPaymentPayload(buildPaymentRequired({ accepts: [usdcReq("2000000")] })),
+        ).rejects.toThrow(/maxAmountPerPayment/);
       });
     });
 
